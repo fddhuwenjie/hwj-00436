@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "createdAt": "2026-06-12T05:54:35.409Z",
+  "directory": "/Users/huwenjie/项目/胡文杰题目汇总/项目/hwj-00436/test_new_features/watch_test",
+  "files": {
+    "file1.txt": {
+      "path": "file1.txt",
+      "size": 16,
+      "sha256": "4ccfac83d4aadc93c5d62a50cd894c4b213e3ab1d5654800a61356a70e0b1f37",
+      "modifiedAt": "2026-06-12T05:54:35.408Z"
+    },
+    "new_file.txt": {
+      "path": "new_file.txt",
+      "size": 11,
+      "sha256": "fe32608c9ef5b6cf7e3f946480253ff76f24f4ec0678f3d0f07f9844cbff9601",
+      "modifiedAt": "2026-06-12T05:54:35.407Z"
+    },
+    "subdir/file3.txt": {
+      "path": "subdir/file3.txt",
+      "size": 11,
+      "sha256": "2aba0fa4e3b6aa9f23baaa5f838c3475142f33dc42dc3da3a4ec4b01ac2e5beb",
+      "modifiedAt": "2026-06-12T05:54:35.405Z"
+    }
+  }
+}

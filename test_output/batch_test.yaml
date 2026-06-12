@@ -1,0 +1,11 @@
+
+tasks:
+  - action: encrypt
+    input: "/Users/huwenjie/项目/胡文杰题目汇总/项目/hwj-00436/examples/document.txt"
+    password: "batchtest123"
+    output: "/Users/huwenjie/项目/胡文杰题目汇总/项目/hwj-00436/test_output/batch_output/doc_batch.enc"
+  
+  - action: hash
+    input: "/Users/huwenjie/项目/胡文杰题目汇总/项目/hwj-00436/examples/data.json"
+    algorithm: "sha256"
+    output: "/Users/huwenjie/项目/胡文杰题目汇总/项目/hwj-00436/test_output/batch_output/data_hash.txt"

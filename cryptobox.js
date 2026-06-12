@@ -13,9 +13,13 @@ const {
 const {
   generateKeyPairSync,
   encryptRsaFile,
+  encryptRsaFileWithKey,
   decryptRsaFile,
+  decryptRsaFileWithKey,
   signFile,
+  signFileWithKey,
   verifyFile,
+  verifyFileWithKey,
   RSA_KEY_SIZE,
 } = require('./lib/asymmetric');
 const {
@@ -43,11 +47,35 @@ const {
 const { runBatch } = require('./lib/batch');
 const { fileExists, isDirectory, formatBytes, formatTime } = require('./lib/utils');
 const { getLogs, LOG_FILE } = require('./lib/logger');
+const {
+  keystoreExists,
+  initKeystore,
+  addKey,
+  listKeys,
+  getKey,
+  exportKey,
+  removeKey,
+  KEYSTORE_FILE,
+} = require('./lib/keystore');
+const {
+  createBaseline,
+  checkDirectory,
+  autoWatch,
+  BASELINE_FILENAME,
+} = require('./lib/watch');
+const {
+  pipeEncrypt,
+  pipeDecrypt,
+  pipeHash,
+} = require('./lib/pipe');
 
 function parseArgs(args) {
   const result = {
     command: null,
+    subcommand: null,
+    args: [],
     file: null,
+    secondArg: null,
     options: {},
   };
   
@@ -56,7 +84,7 @@ function parseArgs(args) {
   }
   
   let i = 0;
-  let fileSet = false;
+  let positional = [];
   
   if (!args[0].startsWith('-')) {
     result.command = args[0];
@@ -72,7 +100,7 @@ function parseArgs(args) {
         const key = arg.slice(2, eqIdx);
         const value = arg.slice(eqIdx + 1);
         result.options[key] = value;
-      } else if (args[i + 1] && !args[i + 1].startsWith('--')) {
+      } else if (args[i + 1] && !args[i + 1].startsWith('--') && !args[i + 1].startsWith('-')) {
         const key = arg.slice(2);
         result.options[key] = args[i + 1];
         i += 2;
@@ -84,12 +112,31 @@ function parseArgs(args) {
     } else if (arg.startsWith('-')) {
       const key = arg.slice(1);
       result.options[key] = true;
-    } else if (!fileSet) {
-      result.file = arg;
-      fileSet = true;
+    } else {
+      positional.push(arg);
     }
     
     i++;
+  }
+  
+  result.args = positional;
+  
+  const commandsWithSubcommand = ['keystore', 'watch', 'pipe'];
+  if (commandsWithSubcommand.includes(result.command) && positional.length >= 1) {
+    result.subcommand = positional[0];
+    if (positional.length >= 2) {
+      result.file = positional[1];
+    }
+    if (positional.length >= 3) {
+      result.secondArg = positional[2];
+    }
+  } else {
+    if (positional.length >= 1) {
+      result.file = positional[0];
+    }
+    if (positional.length >= 2) {
+      result.secondArg = positional[1];
+    }
   }
   
   return result;
@@ -114,6 +161,23 @@ CryptoBox - 终端文件加密/解密工具箱
     sign <file>              对文件签名
     verify <file>            验证文件签名
 
+  密钥管理:
+    keystore init            初始化密钥库 (设置主密码)
+    keystore add <name>      生成并存入命名密钥 (--type rsa|aes)
+    keystore list            列出所有已存密钥
+    keystore export <name>   导出指定密钥
+    keystore remove <name>   删除指定密钥
+
+  文件完整性监控:
+    watch init <dir>         生成目录基线快照
+    watch check <dir>        对比当前状态与基线
+    watch auto <dir>         自动监控目录变更 (--interval 30)
+
+  流式管道:
+    pipe encrypt             从 stdin 流式加密到 stdout
+    pipe decrypt             从 stdin 流式解密到 stdout
+    pipe hash                从 stdin 流式计算哈希 (--algo sha256)
+
   哈希校验:
     hash <file>              计算文件哈希
     checksum <file>          验证文件哈希
@@ -135,6 +199,7 @@ CryptoBox - 终端文件加密/解密工具箱
 
 常用选项:
   --password <pwd>           指定密码
+  --keyname <name>           从密钥库引用密钥 (encrypt/decrypt/sign/verify)
   --output <path>            指定输出路径
   --algorithm <algo>         指定哈希算法 (md5/sha1/sha256/sha512)
   --public-key <path>        公钥文件路径
@@ -143,6 +208,9 @@ CryptoBox - 终端文件加密/解密工具箱
   --length <n>               密码长度 (默认16)
   --symbols                  密码包含特殊符号
   --recursive                递归处理目录
+  --progress                 显示处理进度 (pipe 命令)
+  --interval <seconds>       自动检查间隔秒数 (watch auto)
+  --type <rsa|aes>           密钥类型 (keystore add)
   --yes, -y                  跳过确认提示
 
 示例:
@@ -153,6 +221,16 @@ CryptoBox - 终端文件加密/解密工具箱
   node cryptobox.js shred old_data.txt --passes 7
   node cryptobox.js genpass --length 32 --symbols
   node cryptobox.js batch tasks.yaml
+  node cryptobox.js keystore init
+  node cryptobox.js keystore add mykey --type rsa
+  node cryptobox.js keystore list
+  node cryptobox.js encrypt file.txt --keyname myAesKey
+  node cryptobox.js watch init ./mydir
+  node cryptobox.js watch check ./mydir
+  node cryptobox.js watch auto ./mydir --interval 60
+  cat file | node cryptobox.js pipe encrypt --password xxx > file.enc
+  cat file.enc | node cryptobox.js pipe decrypt --password xxx > file
+  cat bigfile | node cryptobox.js pipe hash --algo sha256 --progress
 `);
 }
 
@@ -221,37 +299,62 @@ function printProgressBar(progress, label = '') {
 
 async function cmdEncrypt(parsed) {
   const input = parsed.file;
+  const keyname = parsed.options.keyname;
   if (!input) {
     console.error('错误: 请指定要加密的文件或目录');
     process.exit(1);
   }
-  
+
   if (!fileExists(input)) {
     console.error(`错误: 文件不存在: ${input}`);
     process.exit(1);
   }
-  
+
   let password = parsed.options.password;
-  if (!password) {
+  let keyHex = null;
+
+  if (keyname) {
+    try {
+      const key = await loadKeyFromKeystore(keyname, 'aes', parsed);
+      keyHex = key.data.key;
+    } catch (err) {
+      console.error(`✗ 加载密钥失败: ${err.message}`);
+      process.exit(1);
+    }
+  } else if (!password) {
     password = await askPassword(true);
     if (!password) process.exit(1);
   }
-  
+
   const output = parsed.options.output;
-  
+
   console.log(`正在加密 ${input} ...`);
-  console.log(`算法: AES-256-GCM (PBKDF2, ${PBKDF2_ITERATIONS} iterations)`);
-  
+  if (keyHex) {
+    console.log(`算法: AES-256-GCM (密钥: ${keyname})`);
+  } else {
+    console.log(`算法: AES-256-GCM (PBKDF2, ${PBKDF2_ITERATIONS} iterations)`);
+  }
+
   try {
     let result;
     if (isDirectory(input)) {
-      result = encryptDirectory(input, password, output);
+      if (keyHex) {
+        const { encryptDirectoryWithKey } = require('./lib/symmetric');
+        result = encryptDirectoryWithKey(input, keyHex, output);
+      } else {
+        result = encryptDirectory(input, password, output);
+      }
       console.log(`✓ 加密完成，共 ${result.files} 个文件`);
       for (const r of result.results) {
         console.log(`  ${r.input} -> ${r.output} (${formatBytes(r.size)})`);
       }
     } else {
-      result = encryptFile(input, password, output);
+      if (keyHex) {
+        const { encryptFileWithKey } = require('./lib/symmetric');
+        result = encryptFileWithKey(input, keyHex, output);
+      } else {
+        result = encryptFile(input, password, output);
+      }
       console.log(`✓ 加密成功`);
       console.log(`  输入: ${result.input}`);
       console.log(`  输出: ${result.output}`);
@@ -265,36 +368,57 @@ async function cmdEncrypt(parsed) {
 
 async function cmdDecrypt(parsed) {
   const input = parsed.file;
+  const keyname = parsed.options.keyname;
   if (!input) {
     console.error('错误: 请指定要解密的文件或目录');
     process.exit(1);
   }
-  
+
   if (!fileExists(input)) {
     console.error(`错误: 文件不存在: ${input}`);
     process.exit(1);
   }
-  
+
   let password = parsed.options.password;
-  if (!password) {
+  let keyHex = null;
+
+  if (keyname) {
+    try {
+      const key = await loadKeyFromKeystore(keyname, 'aes', parsed);
+      keyHex = key.data.key;
+    } catch (err) {
+      console.error(`✗ 加载密钥失败: ${err.message}`);
+      process.exit(1);
+    }
+  } else if (!password) {
     password = await askPassword(false);
     if (!password) process.exit(1);
   }
-  
+
   const output = parsed.options.output;
-  
+
   console.log(`正在解密 ${input} ...`);
-  
+
   try {
     let result;
     if (isDirectory(input)) {
-      result = decryptDirectory(input, password, output);
+      if (keyHex) {
+        const { decryptDirectoryWithKey } = require('./lib/symmetric');
+        result = decryptDirectoryWithKey(input, keyHex, output);
+      } else {
+        result = decryptDirectory(input, password, output);
+      }
       console.log(`✓ 解密完成，共 ${result.files} 个文件`);
       for (const r of result.results) {
         console.log(`  ${r.input} -> ${r.output} (${formatBytes(r.size)})`);
       }
     } else {
-      result = decryptFile(input, password, output);
+      if (keyHex) {
+        const { decryptFileWithKey } = require('./lib/symmetric');
+        result = decryptFileWithKey(input, keyHex, output);
+      } else {
+        result = decryptFile(input, password, output);
+      }
       console.log(`✓ 解密成功`);
       console.log(`  输入: ${result.input}`);
       console.log(`  输出: ${result.output}`);
@@ -325,26 +449,34 @@ function cmdKeygen(parsed) {
   }
 }
 
-function cmdEncryptRsa(parsed) {
+async function cmdEncryptRsa(parsed) {
   const input = parsed.file;
-  const publicKey = parsed.options['public-key'] || parsed.options.publicKey;
-  
+  const publicKeyPath = parsed.options['public-key'] || parsed.options.publicKey;
+  const keyname = parsed.options.keyname;
+
   if (!input) {
     console.error('错误: 请指定要加密的文件');
     process.exit(1);
   }
-  if (!publicKey) {
-    console.error('错误: 请指定公钥文件 (--public-key)');
+  if (!publicKeyPath && !keyname) {
+    console.error('错误: 请指定公钥文件 (--public-key) 或密钥库密钥名 (--keyname)');
     process.exit(1);
   }
-  
+
   const output = parsed.options.output;
-  
+
   console.log(`正在用RSA加密 ${input} ...`);
-  console.log(`公钥: ${publicKey}`);
-  
+
   try {
-    const result = encryptRsaFile(input, publicKey, output);
+    let result;
+    if (keyname) {
+      const key = await loadKeyFromKeystore(keyname, 'rsa', parsed);
+      console.log(`公钥: 密钥库 "${keyname}"`);
+      result = encryptRsaFileWithKey(input, key.data.publicKey, output);
+    } else {
+      console.log(`公钥: ${publicKeyPath}`);
+      result = encryptRsaFile(input, publicKeyPath, output);
+    }
     console.log('✓ 加密成功');
     console.log(`  输入: ${result.input}`);
     console.log(`  输出: ${result.output}`);
@@ -355,25 +487,34 @@ function cmdEncryptRsa(parsed) {
   }
 }
 
-function cmdDecryptRsa(parsed) {
+async function cmdDecryptRsa(parsed) {
   const input = parsed.file;
-  const privateKey = parsed.options['private-key'] || parsed.options.privateKey;
-  
+  const privateKeyPath = parsed.options['private-key'] || parsed.options.privateKey;
+  const keyname = parsed.options.keyname;
+
   if (!input) {
     console.error('错误: 请指定要解密的文件');
     process.exit(1);
   }
-  if (!privateKey) {
-    console.error('错误: 请指定私钥文件 (--private-key)');
+  if (!privateKeyPath && !keyname) {
+    console.error('错误: 请指定私钥文件 (--private-key) 或密钥库密钥名 (--keyname)');
     process.exit(1);
   }
-  
+
   const output = parsed.options.output;
-  
+
   console.log(`正在用RSA解密 ${input} ...`);
-  
+
   try {
-    const result = decryptRsaFile(input, privateKey, output);
+    let result;
+    if (keyname) {
+      const key = await loadKeyFromKeystore(keyname, 'rsa', parsed);
+      console.log(`私钥: 密钥库 "${keyname}"`);
+      result = decryptRsaFileWithKey(input, key.data.privateKey, output);
+    } else {
+      console.log(`私钥: ${privateKeyPath}`);
+      result = decryptRsaFile(input, privateKeyPath, output);
+    }
     console.log('✓ 解密成功');
     console.log(`  输入: ${result.input}`);
     console.log(`  输出: ${result.output}`);
@@ -384,26 +525,33 @@ function cmdDecryptRsa(parsed) {
   }
 }
 
-function cmdSign(parsed) {
+async function cmdSign(parsed) {
   const input = parsed.file;
-  const privateKey = parsed.options['private-key'] || parsed.options.privateKey;
-  
+  const privateKeyPath = parsed.options['private-key'] || parsed.options.privateKey;
+  const keyname = parsed.options.keyname;
+
   if (!input) {
     console.error('错误: 请指定要签名的文件');
     process.exit(1);
   }
-  if (!privateKey) {
-    console.error('错误: 请指定私钥文件 (--private-key)');
+  if (!privateKeyPath && !keyname) {
+    console.error('错误: 请指定私钥文件 (--private-key) 或密钥库密钥名 (--keyname)');
     process.exit(1);
   }
-  
+
   const output = parsed.options.output;
-  
+
   console.log(`正在对文件签名...`);
   console.log(`文件: ${input}`);
-  
+
   try {
-    const result = signFile(input, privateKey, output);
+    let result;
+    if (keyname) {
+      const key = await loadKeyFromKeystore(keyname, 'rsa', parsed);
+      result = signFileWithKey(input, key.data.privateKey, output);
+    } else {
+      result = signFile(input, privateKeyPath, output);
+    }
     console.log('✓ 签名成功');
     console.log(`  签名文件: ${result.signature}`);
   } catch (err) {
@@ -412,25 +560,32 @@ function cmdSign(parsed) {
   }
 }
 
-function cmdVerify(parsed) {
+async function cmdVerify(parsed) {
   const input = parsed.file;
-  const publicKey = parsed.options['public-key'] || parsed.options.publicKey;
+  const publicKeyPath = parsed.options['public-key'] || parsed.options.publicKey;
+  const keyname = parsed.options.keyname;
   const signature = parsed.options.signature;
-  
+
   if (!input) {
     console.error('错误: 请指定要验证的文件');
     process.exit(1);
   }
-  if (!publicKey) {
-    console.error('错误: 请指定公钥文件 (--public-key)');
+  if (!publicKeyPath && !keyname) {
+    console.error('错误: 请指定公钥文件 (--public-key) 或密钥库密钥名 (--keyname)');
     process.exit(1);
   }
-  
+
   console.log(`正在验证签名...`);
   console.log(`文件: ${input}`);
-  
+
   try {
-    const result = verifyFile(input, publicKey, signature);
+    let result;
+    if (keyname) {
+      const key = await loadKeyFromKeystore(keyname, 'rsa', parsed);
+      result = verifyFileWithKey(input, key.data.publicKey, signature);
+    } else {
+      result = verifyFile(input, publicKeyPath, signature);
+    }
     if (result.valid) {
       console.log('✓ 签名有效 - 文件未被篡改');
     } else {
@@ -766,15 +921,15 @@ function cmdBatch(parsed) {
 function cmdLogs(parsed) {
   const limit = parseInt(parsed.options.limit) || 50;
   const logs = getLogs(limit);
-  
+
   if (logs.length === 0) {
     console.log('暂无操作日志');
     return;
   }
-  
+
   console.log(`最近 ${logs.length} 条操作日志 (日志文件: ${LOG_FILE})`);
   console.log('');
-  
+
   for (const log of logs) {
     const time = new Date(log.timestamp).toLocaleString('zh-CN');
     const status = log.status === 'success' ? '✓' : (log.status === 'failed' ? '✗' : '•');
@@ -783,6 +938,447 @@ function cmdLogs(parsed) {
     if (log.algorithm) console.log(`   算法: ${log.algorithm}`);
     if (log.outputFile) console.log(`   输出: ${log.outputFile}`);
     if (log.status && log.status !== 'success') console.log(`   状态: ${log.status}`);
+  }
+}
+
+async function getMasterPassword(parsed = null, confirm = false) {
+  if (parsed && parsed.options) {
+    if (parsed.options['master-password']) {
+      return parsed.options['master-password'];
+    }
+    if (parsed.options.masterPassword) {
+      return parsed.options.masterPassword;
+    }
+  }
+  if (process.env.CRYPTOBOX_MASTER_PASSWORD) {
+    return process.env.CRYPTOBOX_MASTER_PASSWORD;
+  }
+  return askPassword(confirm);
+}
+
+async function cmdKeystore(parsed) {
+  const subcommand = parsed.subcommand;
+
+  if (!subcommand) {
+    console.error('错误: 请指定 keystore 子命令 (init/add/list/export/remove)');
+    process.exit(1);
+  }
+
+  switch (subcommand) {
+    case 'init':
+      await cmdKeystoreInit(parsed);
+      break;
+    case 'add':
+      await cmdKeystoreAdd(parsed);
+      break;
+    case 'list':
+      await cmdKeystoreList(parsed);
+      break;
+    case 'export':
+      await cmdKeystoreExport(parsed);
+      break;
+    case 'remove':
+      await cmdKeystoreRemove(parsed);
+      break;
+    default:
+      console.error(`未知的 keystore 子命令: ${subcommand}`);
+      console.log('支持的子命令: init, add, list, export, remove');
+      process.exit(1);
+  }
+}
+
+async function cmdKeystoreInit(parsed) {
+  if (keystoreExists()) {
+    console.error('错误: 密钥库已存在');
+    process.exit(1);
+  }
+
+  const password = await getMasterPassword(parsed, true);
+  if (!password) {
+    console.error('错误: 密码不能为空');
+    process.exit(1);
+  }
+
+  try {
+    const result = initKeystore(password);
+    console.log('✓ 密钥库初始化成功');
+    console.log(`  密钥库文件: ${result.keystoreFile}`);
+  } catch (err) {
+    console.error(`✗ 初始化失败: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+async function cmdKeystoreAdd(parsed) {
+  const name = parsed.file;
+  const type = (parsed.options.type || 'aes').toLowerCase();
+
+  if (!name) {
+    console.error('错误: 请指定密钥名称');
+    process.exit(1);
+  }
+
+  if (!['rsa', 'aes'].includes(type)) {
+    console.error(`错误: 不支持的密钥类型: ${type}`);
+    console.error('支持的类型: rsa, aes');
+    process.exit(1);
+  }
+
+  const password = await getMasterPassword(parsed, false);
+  if (!password) {
+    console.error('错误: 主密码不能为空');
+    process.exit(1);
+  }
+
+  try {
+    const result = addKey(name, type, password);
+    console.log('✓ 密钥添加成功');
+    console.log(`  名称: ${result.name}`);
+    console.log(`  类型: ${result.type.toUpperCase()}`);
+    console.log(`  创建时间: ${new Date(result.createdAt).toLocaleString('zh-CN')}`);
+    console.log(`  指纹: ${result.fingerprint}`);
+  } catch (err) {
+    console.error(`✗ 添加失败: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+async function cmdKeystoreList(parsed) {
+  const password = await getMasterPassword(parsed, false);
+  if (!password) {
+    console.error('错误: 主密码不能为空');
+    process.exit(1);
+  }
+
+  try {
+    const result = listKeys(password);
+    console.log(`密钥库: ${result.keystoreFile}`);
+    console.log(`密钥总数: ${result.total}`);
+    console.log('');
+
+    if (result.keys.length === 0) {
+      console.log('（密钥库为空）');
+      return;
+    }
+
+    console.log('名称\t类型\t创建时间\t指纹');
+    console.log('----\t----\t--------\t----');
+    for (const key of result.keys) {
+      const time = new Date(key.createdAt).toLocaleString('zh-CN');
+      console.log(`${key.name}\t${key.type.toUpperCase()}\t${time}\t${key.fingerprint}`);
+    }
+  } catch (err) {
+    console.error(`✗ 获取列表失败: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+async function cmdKeystoreExport(parsed) {
+  const name = parsed.file;
+  const outputDir = parsed.options.output || '.';
+
+  if (!name) {
+    console.error('错误: 请指定要导出的密钥名称');
+    process.exit(1);
+  }
+
+  const password = await getMasterPassword(parsed, false);
+  if (!password) {
+    console.error('错误: 主密码不能为空');
+    process.exit(1);
+  }
+
+  try {
+    const result = exportKey(name, password, outputDir);
+    console.log('✓ 密钥导出成功');
+    console.log(`  名称: ${result.name}`);
+    console.log(`  类型: ${result.type.toUpperCase()}`);
+    console.log(`  导出文件:`);
+    for (const f of result.files) {
+      console.log(`    ${f.type}: ${f.path}`);
+    }
+  } catch (err) {
+    console.error(`✗ 导出失败: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+async function cmdKeystoreRemove(parsed) {
+  const name = parsed.file;
+
+  if (!name) {
+    console.error('错误: 请指定要删除的密钥名称');
+    process.exit(1);
+  }
+
+  if (!parsed.options.yes && !parsed.options.y) {
+    const answer = await askQuestion(`⚠️  确定要删除密钥 "${name}" 吗？此操作不可恢复！(yes/N) `);
+    if (answer.toLowerCase() !== 'yes' && answer.toLowerCase() !== 'y') {
+      console.log('操作已取消');
+      return;
+    }
+  }
+
+  const password = await getMasterPassword(parsed, false);
+  if (!password) {
+    console.error('错误: 主密码不能为空');
+    process.exit(1);
+  }
+
+  try {
+    const result = removeKey(name, password);
+    console.log('✓ 密钥已删除');
+    console.log(`  名称: ${result.name}`);
+    console.log(`  类型: ${result.type.toUpperCase()}`);
+  } catch (err) {
+    console.error(`✗ 删除失败: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+async function loadKeyFromKeystore(keyname, expectedType = null, parsed = null) {
+  const password = await getMasterPassword(parsed, false);
+  if (!password) {
+    throw new Error('主密码不能为空');
+  }
+
+  const key = getKey(keyname, password);
+
+  if (expectedType && key.type !== expectedType) {
+    throw new Error(`密钥 "${keyname}" 类型为 ${key.type}，期望 ${expectedType}`);
+  }
+
+  return key;
+}
+
+function cmdWatch(parsed) {
+  const subcommand = parsed.subcommand;
+
+  if (!subcommand) {
+    console.error('错误: 请指定 watch 子命令 (init/check/auto)');
+    process.exit(1);
+  }
+
+  switch (subcommand) {
+    case 'init':
+      cmdWatchInit(parsed);
+      break;
+    case 'check':
+      cmdWatchCheck(parsed);
+      break;
+    case 'auto':
+      cmdWatchAuto(parsed);
+      break;
+    default:
+      console.error(`未知的 watch 子命令: ${subcommand}`);
+      console.log('支持的子命令: init, check, auto');
+      process.exit(1);
+  }
+}
+
+function cmdWatchInit(parsed) {
+  const dir = parsed.file || '.';
+
+  if (!isDirectory(dir)) {
+    console.error(`错误: 不是目录: ${dir}`);
+    process.exit(1);
+  }
+
+  try {
+    const result = createBaseline(dir);
+    console.log('✓ 基线创建成功');
+    console.log(`  目录: ${result.baselinePath}`);
+    console.log(`  文件数: ${result.fileCount}`);
+    console.log(`  创建时间: ${new Date(result.createdAt).toLocaleString('zh-CN')}`);
+  } catch (err) {
+    console.error(`✗ 创建基线失败: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+function cmdWatchCheck(parsed) {
+  const dir = parsed.file || '.';
+
+  if (!isDirectory(dir)) {
+    console.error(`错误: 不是目录: ${dir}`);
+    process.exit(1);
+  }
+
+  try {
+    const result = checkDirectory(dir);
+    console.log(`目录: ${result.directory}`);
+    console.log(`检查时间: ${new Date(result.checkedAt).toLocaleString('zh-CN')}`);
+    console.log(`基线创建时间: ${new Date(result.baselineCreatedAt).toLocaleString('zh-CN')}`);
+    console.log(`当前文件数: ${result.totalFiles} (基线: ${result.baselineFiles})`);
+    console.log('');
+
+    if (!result.hasChanges) {
+      console.log('✓ 未检测到变更，所有文件完整');
+      return;
+    }
+
+    if (result.added.length > 0) {
+      console.log(`新增文件 (${result.added.length}):`);
+      for (const f of result.added) {
+        console.log(`  + ${f.path} (${formatBytes(f.size)})`);
+      }
+      console.log('');
+    }
+
+    if (result.removed.length > 0) {
+      console.log(`删除文件 (${result.removed.length}):`);
+      for (const f of result.removed) {
+        console.log(`  - ${f.path}`);
+      }
+      console.log('');
+    }
+
+    if (result.modified.length > 0) {
+      console.log(`修改文件 (${result.modified.length}):`);
+      for (const f of result.modified) {
+        console.log(`  * ${f.path}`);
+        console.log(`    大小变化: ${f.diffSummary.sizeChange}`);
+        console.log(`    旧哈希: ${f.oldSha256}`);
+        console.log(`    新哈希: ${f.newSha256}`);
+      }
+    }
+
+    process.exit(1);
+  } catch (err) {
+    console.error(`✗ 检查失败: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+function cmdWatchAuto(parsed) {
+  const dir = parsed.file || '.';
+  const interval = parseInt(parsed.options.interval) || 30;
+
+  if (!isDirectory(dir)) {
+    console.error(`错误: 不是目录: ${dir}`);
+    process.exit(1);
+  }
+
+  try {
+    const { stop } = autoWatch(dir, interval);
+
+    process.on('SIGINT', () => {
+      stop();
+      process.exit(0);
+    });
+  } catch (err) {
+    console.error(`✗ 监控启动失败: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+async function cmdPipe(parsed) {
+  const subcommand = parsed.subcommand;
+
+  if (!subcommand) {
+    console.error('错误: 请指定 pipe 子命令 (encrypt/decrypt/hash)');
+    process.exit(1);
+  }
+
+  switch (subcommand) {
+    case 'encrypt':
+      await cmdPipeEncrypt(parsed);
+      break;
+    case 'decrypt':
+      await cmdPipeDecrypt(parsed);
+      break;
+    case 'hash':
+      await cmdPipeHash(parsed);
+      break;
+    default:
+      console.error(`未知的 pipe 子命令: ${subcommand}`);
+      console.log('支持的子命令: encrypt, decrypt, hash');
+      process.exit(1);
+  }
+}
+
+async function cmdPipeEncrypt(parsed) {
+  let password = parsed.options.password;
+  const keyname = parsed.options.keyname;
+  const showProgress = !!parsed.options.progress;
+
+  if (!password && !keyname) {
+    password = await askPassword(true);
+    if (!password) process.exit(1);
+  }
+
+  try {
+    let keyHex = null;
+    if (keyname) {
+      const key = await loadKeyFromKeystore(keyname, 'aes', parsed);
+      keyHex = key.data.key;
+    }
+
+    const options = {
+      progress: showProgress,
+      keyHex,
+    };
+
+    if (keyHex) {
+      await pipeEncrypt(keyHex, { ...options, useKey: true });
+    } else {
+      await pipeEncrypt(password, options);
+    }
+  } catch (err) {
+    console.error(`\n✗ 加密失败: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+async function cmdPipeDecrypt(parsed) {
+  let password = parsed.options.password;
+  const keyname = parsed.options.keyname;
+  const showProgress = !!parsed.options.progress;
+
+  if (!password && !keyname) {
+    password = await askPassword(false);
+    if (!password) process.exit(1);
+  }
+
+  try {
+    let keyHex = null;
+    if (keyname) {
+      const key = await loadKeyFromKeystore(keyname, 'aes', parsed);
+      keyHex = key.data.key;
+    }
+
+    const options = {
+      progress: showProgress,
+      keyHex,
+    };
+
+    if (keyHex) {
+      await pipeDecrypt(keyHex, { ...options, useKey: true });
+    } else {
+      await pipeDecrypt(password, options);
+    }
+  } catch (err) {
+    console.error(`\n✗ 解密失败: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+async function cmdPipeHash(parsed) {
+  const algorithm = (parsed.options.algo || parsed.options.algorithm || 'sha256').toLowerCase();
+  const showProgress = !!parsed.options.progress;
+
+  if (!SUPPORTED_ALGORITHMS.includes(algorithm)) {
+    console.error(`错误: 不支持的算法: ${algorithm}`);
+    console.error(`支持的算法: ${SUPPORTED_ALGORITHMS.join(', ')}`);
+    process.exit(1);
+  }
+
+  try {
+    const result = await pipeHash(algorithm, { progress: showProgress });
+    console.log(result);
+  } catch (err) {
+    console.error(`\n✗ 哈希计算失败: ${err.message}`);
+    process.exit(1);
   }
 }
 
@@ -807,17 +1403,17 @@ async function main() {
       break;
     case 'encrypt-rsa':
     case 'encrypt_rsa':
-      cmdEncryptRsa(parsed);
+      await cmdEncryptRsa(parsed);
       break;
     case 'decrypt-rsa':
     case 'decrypt_rsa':
-      cmdDecryptRsa(parsed);
+      await cmdDecryptRsa(parsed);
       break;
     case 'sign':
-      cmdSign(parsed);
+      await cmdSign(parsed);
       break;
     case 'verify':
-      cmdVerify(parsed);
+      await cmdVerify(parsed);
       break;
     case 'hash':
       cmdHash(parsed);
@@ -844,6 +1440,15 @@ async function main() {
       break;
     case 'logs':
       cmdLogs(parsed);
+      break;
+    case 'keystore':
+      await cmdKeystore(parsed);
+      break;
+    case 'watch':
+      cmdWatch(parsed);
+      break;
+    case 'pipe':
+      await cmdPipe(parsed);
       break;
     default:
       console.error(`未知命令: ${parsed.command}`);
