@@ -1,0 +1,5 @@
+{"timestamp":"2026-06-12T01:14:10.877Z","operation":"hash","file":"examples/document.txt","algorithm":"SHA256","hash":"cabd158e5620d597391aed40e95a9327e1bfd88e68f8a5cbdb8237881d8406b5","status":"success"}
+{"timestamp":"2026-06-12T01:14:21.151Z","operation":"encrypt","file":"examples/document.txt","algorithm":"AES-256-GCM","status":"success","outputFile":"examples/document.txt.enc"}
+{"timestamp":"2026-06-12T01:14:21.224Z","operation":"decrypt","file":"examples/document.txt.enc","algorithm":"AES-256-GCM","status":"success","outputFile":"examples/document.txt"}
+{"timestamp":"2026-06-12T01:15:01.525Z","operation":"sign","file":"examples/document.txt","algorithm":"RSA-SHA256","signatureFile":"examples/document.txt.sig","status":"success"}
+{"timestamp":"2026-06-12T01:15:01.570Z","operation":"verify","file":"examples/document.txt","algorithm":"RSA-SHA256","valid":true,"status":"success"}

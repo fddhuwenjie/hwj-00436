@@ -1,0 +1,25 @@
+# CryptoBox 批量任务配置示例
+# 使用方法: node cryptobox.js batch example_batch.yaml
+
+password: "DemoPassword123!"
+output: "./examples/output"
+stopOnError: false
+
+tasks:
+  - action: encrypt
+    input: "./examples/document.txt"
+    output: "./examples/output/document.txt.enc"
+  
+  - action: encrypt
+    input: "./examples/data.json"
+    output: "./examples/output/data.json.enc"
+  
+  - action: hash
+    input: "./examples/document.txt"
+    algorithm: "sha256"
+    output: "./examples/output/document.sha256"
+  
+  - action: hash
+    input: "./examples"
+    algorithm: "sha256"
+    output: "./examples/output/all_files.sha256sum"

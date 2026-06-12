@@ -1,0 +1,15 @@
+{
+  "name": "CryptoBox Test Data",
+  "version": "1.0.0",
+  "description": "用于测试加密功能的JSON数据文件",
+  "items": [
+    {"id": 1, "name": "项目A", "status": "active"},
+    {"id": 2, "name": "项目B", "status": "pending"},
+    {"id": 3, "name": "项目C", "status": "completed"}
+  ],
+  "metadata": {
+    "created": "2024-01-01",
+    "author": "tester",
+    "tags": ["test", "crypto", "demo"]
+  }
+}
